@@ -158,19 +158,18 @@ enum DiskScanner {
     }
 
     static func allocatedDirectorySize(_ root: URL) async throws -> Int64? {
-        let (result, rootBytes) = try await walk(root, wholeDisk: false, selectedFolder: nil,
-                                                 privacy: DiskScanPrivacy(), sizeOnly: true, onInventory: nil, onDirectory: nil)
-        return result.isPartial ? nil : rootBytes + result.totalBytes
+        try await walk(root, wholeDisk: false, selectedFolder: nil, privacy: DiskScanPrivacy(),
+                       sizeOnly: true, onInventory: nil, onDirectory: nil).allocatedSize
     }
 
     private static func walk(_ root: URL, wholeDisk: Bool, selectedFolder: URL?, privacy: DiskScanPrivacy,
                              sizeOnly: Bool, onInventory: (@Sendable (DiskScanResult) -> Void)?,
-                             onDirectory: (@Sendable (String) -> Void)?) async throws -> (result: DiskScanResult, rootBytes: Int64) {
+                             onDirectory: (@Sendable (String) -> Void)?) async throws -> (result: DiskScanResult, allocatedSize: Int64?) {
         let worker = Task.detached(priority: .utility) {
             guard !privacy.needsSelection(root, selectedFolder: selectedFolder) else { throw DiskScanAccessError.selectFolder }
-            let walker = FolderWalk(root: root, wholeDisk: wholeDisk, privacy: privacy)
-            let result = try walker.scan(sizeOnly: sizeOnly, onInventory: onInventory, onDirectory: onDirectory)
-            return (result, walker.rootBytes)
+            let walker = FolderWalk(root: root, wholeDisk: wholeDisk, sizeOnly: sizeOnly, privacy: privacy)
+            let result = try walker.scan(onInventory: onInventory, onDirectory: onDirectory)
+            return (result, walker.allocatedSize)
         }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
@@ -231,9 +230,10 @@ private final class DirectoryWalk {
 }
 
 private final class FolderWalk {
-    private(set) var rootBytes: Int64 = 0
+    private(set) var allocatedSize: Int64?
     private let root: URL
     private let wholeDisk: Bool
+    private let sizeOnly: Bool
     private let privacy: DiskScanPrivacy
     private let deadline: DispatchTime
     private var remaining: Int
@@ -247,15 +247,16 @@ private final class FolderWalk {
     private var sequence = 0
     private let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 
-    init(root: URL, wholeDisk: Bool, privacy: DiskScanPrivacy) {
+    init(root: URL, wholeDisk: Bool, sizeOnly: Bool, privacy: DiskScanPrivacy) {
         self.privacy = privacy
         self.root = DiskScanner.directoryURL(root)
         self.wholeDisk = wholeDisk
+        self.sizeOnly = sizeOnly
         self.deadline = .now() + .seconds(wholeDisk ? 180 : 15)
         self.remaining = wholeDisk ? 6_000_000 : 200_000
     }
 
-    func scan(sizeOnly: Bool, onInventory: ((DiskScanResult) -> Void)?, onDirectory: ((String) -> Void)?) throws -> DiskScanResult {
+    func scan(onInventory: ((DiskScanResult) -> Void)?, onDirectory: ((String) -> Void)?) throws -> DiskScanResult {
         try Task.checkCancellation()
         guard root.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
         var rootInfo = stat()
@@ -276,8 +277,17 @@ private final class FolderWalk {
             throw failure
         }
         guard let rootFrame = DirectoryFrame(fd: rootFD, url: root, privacy: privacy) else { throw posixError() }
-        rootBytes = rootInfo.st_blocks * 512
         devices.insert(rootInfo.st_dev)
+        if sizeOnly {
+            // A bundle needs a complete byte count, including offscreen apps.
+            // Stream the same checked directory walk without collecting tiles or
+            // applying the interactive treemap's item and time limits.
+            let task = DirectoryWalk(index: 0, frame: rootFrame, bytes: rootInfo.st_blocks * 512, cacheChildren: false)
+            while !task.frames.isEmpty { try advance(task) }
+            try Task.checkCancellation()
+            if !task.partial { allocatedSize = task.bytes }
+            return DiskScanResult(root: root, entries: [], isPartial: task.partial)
+        }
         if wholeDisk {
             for url in [DiskScanner.startupRoot, DiskScanner.startupData] {
                 var volume = stat()
@@ -291,12 +301,10 @@ private final class FolderWalk {
             queue.sort { (priority[entries[$0].name, default: 7], entries[$0].name) <
                          (priority[entries[$1].name, default: 7], entries[$1].name) }
         }
-        if !sizeOnly {
-            // A tile keeps its color as its live size changes its rank.
-            let paletteOrder = queue + entries.indices.filter { identities[$0] == nil }
-            for (color, index) in paletteOrder.enumerated() { entries[index].tileColorIndex = color }
-            onInventory?(snapshot(pending: queue.count, finished: false))
-        }
+        // A tile keeps its color as its live size changes its rank.
+        let paletteOrder = queue + entries.indices.filter { identities[$0] == nil }
+        for (color, index) in paletteOrder.enumerated() { entries[index].tileColorIndex = color }
+        onInventory?(snapshot(pending: queue.count, finished: false))
         var next = 0
         var active: [DirectoryWalk] = []
         var nextUpdate = DispatchTime.now()
@@ -308,7 +316,7 @@ private final class FolderWalk {
                 let entry = entries[index]
                 if let frame = DirectoryFrame(fd: openat(rootFrame.fd, entry.name, flags),
                                               url: entry.url, privacy: privacy, expected: identities[index]) {
-                    active.append(DirectoryWalk(index: index, frame: frame, bytes: entry.bytes, cacheChildren: !sizeOnly))
+                    active.append(DirectoryWalk(index: index, frame: frame, bytes: entry.bytes, cacheChildren: true))
                 }
             }
             for task in active where withinBudget {
@@ -330,10 +338,6 @@ private final class FolderWalk {
             }
         }
         try Task.checkCancellation()
-        if sizeOnly {
-            // The applications list only reads the total and completeness.
-            return DiskScanResult(root: root, entries: entries, isPartial: partial || entries.contains(where: \.isPartial))
-        }
         return snapshot(pending: 0, finished: true)
     }
 
@@ -392,7 +396,8 @@ private final class FolderWalk {
                 if wholeDisk && frame.isSystem && strcmp(name, "Volumes") == 0 { return }
                 // d_type comes from the parent directory, without opening the child.
                 let type = Int32(item.pointee.d_type)
-                if type == DT_DIR || type == DT_UNKNOWN || frame.privacyContext != .ordinary {
+                if type == DT_DIR || type == DT_UNKNOWN || frame.privacyContext != .ordinary ||
+                    (sizeOnly && task.frames.count == 1) {
                     guard let label = String(validatingUTF8: name) else { task.partial = true; return }
                     if privacy.isBoundary(label, in: frame.privacyContext) { task.partial = true; return }
                 }
@@ -427,7 +432,9 @@ private final class FolderWalk {
                     }
                 }
                 guard folder else { return }
-                if task.frames.count < 64, let label = String(validatingUTF8: name),
+                // Only the size-only walk keeps the bundle root in this stack.
+                let depth = task.frames.count - (sizeOnly ? 1 : 0)
+                if depth < 64, let label = String(validatingUTF8: name),
                    let child = DirectoryFrame(fd: openat(frame.fd, name, flags),
                                               url: frame.url.appendingPathComponent(label, isDirectory: true),
                                               privacy: privacy, expected: FileIdentity(info),
@@ -438,7 +445,7 @@ private final class FolderWalk {
         }
     }
 
-    private var withinBudget: Bool { remaining > 0 && DispatchTime.now() < deadline }
+    private var withinBudget: Bool { sizeOnly || (remaining > 0 && DispatchTime.now() < deadline) }
 
     private func withName(_ item: UnsafeMutablePointer<dirent>, _ visit: (UnsafePointer<CChar>) -> Void) {
         withUnsafePointer(to: &item.pointee.d_name) { storage in

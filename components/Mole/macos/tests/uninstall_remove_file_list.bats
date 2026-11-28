@@ -977,7 +977,7 @@ SCRIPT
     [ "$status" -eq 0 ] || { echo "status=$status"; echo "$output"; return 1; }
 }
 
-@test "only a hit or a refused stat proves protection, and a signal cancels" {
+@test "container protection follows the caller's evidence policy and propagates signals" {
     run /bin/bash --noprofile --norc <<'SCRIPT'
 set -uo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
@@ -997,6 +997,9 @@ _uninstall_find_system_protected() { echo /x/Data/drkit; return 124; }
 [[ $(answer) == 0 ]] || exit 6
 _uninstall_find_system_protected() { return 143; }
 [[ $(answer) == 143 ]] || exit 7
+create_temp_file() { return 1; }
+[[ $(_MOLE_STRATA_GUI=1 answer) == 0 ]] || exit 8
+[[ $(_MOLE_STRATA_GUI=0 answer) == 1 ]] || exit 9
 SCRIPT
     [ "$status" -eq 0 ] || { echo "status=$status"; echo "$output"; return 1; }
 }

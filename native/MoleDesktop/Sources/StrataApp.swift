@@ -56,6 +56,7 @@ struct WorkspaceView: View {
     private var page: WorkspacePage { workspace.page }
     @AppStorage(AppLanguage.key) private var language: AppLanguage = .system
     @State private var accessEntry: AccessEntry?
+    @State private var uninstallTarget: InstalledApplication?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var navigation
     @StateObject private var cleanup = PreviewModel(kind: .clean)
@@ -91,7 +92,7 @@ struct WorkspaceView: View {
                         workspace.page = .analyze
                         disk.scan(location)
                     }
-                case .software: SoftwarePage()
+                case .software: SoftwarePage { uninstallTarget = $0 }
                 case .optimize: MaintenancePage(model: maintenance)
                 case .analyze: AnalyzePage(model: disk)
                 case .system: SystemPage()
@@ -108,6 +109,10 @@ struct WorkspaceView: View {
         .ignoresSafeArea(.container, edges: .top)
         .sheet(item: $accessEntry) { entry in
             PermissionsView(openSettingsOnAppear: entry == .settings)
+                .environment(\.locale, language.locale)
+        }
+        .sheet(item: $uninstallTarget) { app in
+            AppUninstallView(appURL: app.url, name: app.name)
                 .environment(\.locale, language.locale)
         }
         .environment(\.locale, language.locale)

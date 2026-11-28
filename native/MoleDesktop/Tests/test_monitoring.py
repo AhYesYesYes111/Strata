@@ -14,7 +14,7 @@ cases = {
                           "StatusVitals", "LinkQuality", "Design", "Localization", "ContourMark"],
     "ContourGeometryTests": ["ContourArtwork", "ContourMark"],
     "MixerDiscoveryTests": ["FineTuneConnection", "FineTuneSocket", "Localization"],
-    "ApplicationSizeTests": ["ToolsPages", "DiskScanner", "Localization", "Design", "ContourMark"],
+    "ApplicationSizeTests": ["ToolsPages", "AppUninstallView", "AppUninstaller", "BundledMole", "DiskScanner", "Localization", "Design", "ContourMark"],
     "WholeDiskTests": ["DiskScanner", "DiskSnapshots", "AnalyzePage", "TreemapLayout", "Localization", "Design", "ContourMark"],
     "TreemapTests": ["DiskScanner", "DiskSnapshots", "AnalyzePage", "TreemapLayout", "Localization", "Design", "ContourMark"],
     "HardwareCounterTests": ["HardwareTelemetry"],

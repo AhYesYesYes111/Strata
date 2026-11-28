@@ -18,6 +18,7 @@ jobs:
       - name: Test the desktop app
         run: |
           python3 native/MoleDesktop/Tests/test_cleanup.py
+          python3 native/MoleDesktop/Tests/test_uninstall.py
           python3 native/MoleDesktop/Tests/test_monitoring.py
       - name: Test cleanup protections
         run: |

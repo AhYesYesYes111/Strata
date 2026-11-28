@@ -32,24 +32,6 @@ struct PreviewGroup: Identifiable {
     var entries: [PreviewEntry]
 }
 
-// A finished report or failure can outlive the language it was captured in.
-struct ReportText: LocalizedError {
-    let chinese: String
-    let english: String
-    var value: String { tr(chinese, english) }
-    var errorDescription: String? { value }
-
-    init(_ chinese: String, _ english: String) {
-        self.chinese = chinese
-        self.english = english
-    }
-
-    init(_ error: Error) {
-        if let text = error as? ReportText { self = text }
-        else { self.init(error.localizedDescription, error.localizedDescription) }
-    }
-}
-
 struct CleanupPlan: Equatable {
     let ledgerDigest: String
     let operationRows: [String]
@@ -75,36 +57,21 @@ enum CleanupPreview {
         case preview(PreviewKind), confirmedClean
     }
 
-    // Only one bundled CLI may be scanning or mutating from this app. Keep
-    // ownership through async cancellation and subprocess termination.
-    private actor Runner {
-        var busy = false
-
-        func perform(_ request: Request, approved: CleanupPlan? = nil, onProgress: @escaping @Sendable (String) -> Void) async throws -> CleanupReport {
-            guard !busy else { throw ReportText("另一个 Mole 任务正在运行。请等该任务结束。", "Another Mole task is running. Wait for it to finish.") }
-            busy = true
-            defer { busy = false }
-            if case .confirmedClean = request {
-                let fresh = try await execute(.preview(.clean), onProgress: onProgress)
-                guard fresh.canApplyClean, let approved, fresh.plan == approved else {
-                    return fresh
-                }
-            }
-            return try await execute(request, onProgress: onProgress)
-        }
-    }
-
-    private static let runner = Runner()
-
     static func run(_ kind: PreviewKind,
                     onProgress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> CleanupReport {
-        try await runner.perform(.preview(kind), onProgress: onProgress)
+        try await BundledMole.shared.perform {
+            try await execute(.preview(kind), onProgress: onProgress)
+        }
     }
 
     /// The caller consumes a successful preview and obtains explicit consent
     /// for a fresh full clean. Never turn report text into deletion inputs.
     static func applyConfirmedClean(_ plan: CleanupPlan, onProgress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> CleanupReport {
-        try await runner.perform(.confirmedClean, approved: plan, onProgress: onProgress)
+        try await BundledMole.shared.perform {
+            let fresh = try await execute(.preview(.clean), onProgress: onProgress)
+            guard fresh.canApplyClean, fresh.plan == plan else { return fresh }
+            return try await execute(.confirmedClean, onProgress: onProgress)
+        }
     }
 
     private static func execute(_ request: Request,
@@ -116,17 +83,8 @@ enum CleanupPreview {
         }
 
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let process = Process()
-        process.executableURL = launcher
-        process.currentDirectoryURL = home
-        // A GUI launch has no login shell. Pass only the environment needed by
-        // the bundled CLI, never inherited shell hooks or test path overrides.
-        var environment = [
-            "HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(),
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
-            "TMPDIR": FileManager.default.temporaryDirectory.path,
-            "TERM": "dumb", "LC_ALL": "C", "NO_COLOR": "1", "_MOLE_STRATA_GUI": "1"
-        ]
+        let process = BundledMole.process(launcher)
+        var environment = BundledMole.environment
         let action: ReportText
         let incomplete: ReportText
         switch request {
@@ -143,7 +101,6 @@ enum CleanupPreview {
                                     " Completed changes are permanent. Review the Mole operation log and scan again.")
         }
         process.environment = environment
-        process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -163,7 +120,7 @@ enum CleanupPreview {
         try process.run()
         let termination = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
-        ) { _ in signalProcess(process, SIGTERM) }
+        ) { _ in BundledMole.signalProcess(process, SIGTERM) }
         defer {
             NotificationCenter.default.removeObserver(termination)
             try? pipe.fileHandleForReading.close()
@@ -200,7 +157,7 @@ enum CleanupPreview {
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
         } catch {
-            await stop(process)
+            await BundledMole.stop(process)
             if case .confirmedClean = request {
                 let cause = error is CancellationError ? ReportText("清理已停止。", "Cleanup stopped.") : ReportText(error)
                 throw ReportText(cause.chinese + incomplete.chinese, cause.english + incomplete.english)
@@ -264,29 +221,6 @@ enum CleanupPreview {
             }
         }
         return latest
-    }
-
-    private static func signalProcess(_ process: Process, _ number: Int32) {
-        guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        // Foundation normally gives the CLI its own process group on macOS.
-        // Signal workers together only after confirming this is that group.
-        let target = getpgid(pid) == pid ? -pid : pid
-        _ = Darwin.kill(target, number)
-    }
-
-    private static func stop(_ process: Process) async {
-        signalProcess(process, SIGTERM)
-        // Finish cancellation before the UI can start another preview writing
-        // the same CLI ledger. The caller's task is already cancelled.
-        await Task.detached {
-            for _ in 0..<20 {
-                guard process.isRunning else { return }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            signalProcess(process, SIGKILL)
-            process.waitUntilExit()
-        }.value
     }
 
     private static func readableTranscript(_ data: Data) -> String {

@@ -35,7 +35,7 @@ def main():
                     "-module-cache-path", root / "modules"]
         subprocess.run([
             *compiler, source / "Localization.swift", source / "Design.swift", source / "ContourMark.swift",
-            source / "CleanupPreview.swift", source / "TimingEstimate.swift", source / "ContourArtwork.swift", source / "PreviewPages.swift", source / "ReportSheet.swift", tests / "CleanupFlow.swift",
+            source / "BundledMole.swift", source / "CleanupPreview.swift", source / "TimingEstimate.swift", source / "ContourArtwork.swift", source / "PreviewPages.swift", source / "ReportSheet.swift", tests / "CleanupFlow.swift",
             "-o", executable,
         ], check=True)
         environment = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), BASH_ENV="/dev/null",

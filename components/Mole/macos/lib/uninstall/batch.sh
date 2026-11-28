@@ -721,25 +721,40 @@ _uninstall_container_is_stub() {
     [[ $scan_rc -eq 0 && -z "$entry" ]]
 }
 
-# True when a tree holds an entry System Integrity Protection guards, which
-# nothing outside recoveryOS can remove: the restricted or sunlnk flag, the
-# com.apple.rootless attribute, or an entry macOS refuses to stat at all. Moved
-# to the Trash, such a folder fails every Empty Trash afterwards. A scan that
-# cannot prove protection (timeout, any other error) answers no. The system
-# find by full path: a GNU find earlier in PATH rejects these predicates.
+# SIP flags, the rootless attribute and denied metadata reads can identify
+# entries that prevent a container from being emptied from Trash. The CLI
+# requires positive evidence to retain a tree. The desktop also retains media
+# libraries and any tree whose inspection could not start or finish. Signals
+# during traversal cancel either workflow. These predicates require BSD find.
 _uninstall_find_system_protected() {
+    local -a media_boundary=()
+    if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+        # A container can hold a complete personal library. Stop at its name
+        # rather than opening the package during a protection check.
+        media_boundary=(\( -iname '*.musiclibrary' -o -iname '*.tvlibrary' -o -iname '*.videoslibrary' -o
+            -iname '*.photoslibrary' -o -iname '*.photolibrary' -o -iname '*.aplibrary' -o
+            -path "$1/Data/Music" \) -type d -o)
+    fi
     LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" /usr/bin/find "$1" -maxdepth 4 \
-        \( -flags +restricted -o -flags +sunlnk -o -xattrname com.apple.rootless \) \
+        \( "${media_boundary[@]+"${media_boundary[@]}"}" -flags +restricted -o -flags +sunlnk -o -xattrname com.apple.rootless \) \
         -print -quit
 }
 
 _uninstall_tree_holds_system_protected_entry() {
     local errors="" hit="" refusals="" scan_rc=0 line=""
-    errors=$(create_temp_file) || return 1
+    if ! errors=$(create_temp_file); then
+        if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then return 0; fi
+        return 1
+    fi
     hit=$(_uninstall_find_system_protected "$1" 2> "$errors") || scan_rc=$?
     refusals=$(cat "$errors" 2> /dev/null) || refusals=""
     rm -f -- "$errors" 2> /dev/null || true # SAFE: exact tracked temp file created above
     mole_rc_signal "$scan_rc" && return "$scan_rc"
+    if [[ "${_MOLE_STRATA_GUI:-}" == 1 && $scan_rc -ne 0 ]]; then
+        # The desktop inspects only this explicitly selected container. An
+        # incomplete walk cannot establish that moving the tree is safe.
+        return 0
+    fi
     [[ -n "$hit" ]] && return 0
     while IFS= read -r line; do
         [[ "$line" == "find: "*": Operation not permitted" ]] && return 0
@@ -747,17 +762,19 @@ _uninstall_tree_holds_system_protected_entry() {
     return 1
 }
 
-# Asked only of a sandbox or group container's own folder, and only with Full
-# Disk Access: the walk reads into another app's container, and without the
-# grant a refused read proves nothing and may raise macOS's own prompt. A dry
-# run moves nothing, so it does not walk.
+# The CLI gates this walk on its Full Disk Access probe. The desktop checks
+# only the user-confirmed container and retains it when the walk cannot finish.
 _uninstall_container_holds_system_protected_entry() {
     case "${1%/*}" in
         "$HOME/Library/Containers" | "$HOME/Library/Group Containers") ;;
         *) return 1 ;;
     esac
     is_uninstall_dry_run && return 1
-    has_full_disk_access || return 1
+    if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+        _mole_uninstall_gui_allows_probe "$1" || return 0
+    else
+        has_full_disk_access || return 1
+    fi
     _uninstall_tree_holds_system_protected_entry "$1"
 }
 
@@ -772,6 +789,7 @@ remove_file_list() {
     local use_sudo="${2:-false}"
     local bundle_id="${3:-}"
     local app_path="${4:-}"
+    local reviewed_identities="${5:-}"
     local count=0
     local mode="${MOLE_DELETE_MODE:-permanent}"
 
@@ -827,6 +845,19 @@ remove_file_list() {
     while IFS= read -r file; do
         [[ -n "$file" && -e "$file" ]] || continue
 
+        local reviewed_identity="" record
+        if [[ $# -ge 5 ]]; then
+            while IFS= read -r record; do
+                [[ "${record#* }" == "$file" ]] || continue
+                reviewed_identity="${record%% *}"
+                break
+            done <<< "$reviewed_identities"
+            if [[ ! "$reviewed_identity" =~ ^[0-9]+:[0-9]+:-?[0-9]+$ ]]; then
+                log_operation uninstall SKIPPED "$file" "missing reviewed identity"
+                continue
+            fi
+        fi
+
         local validation_rc=0
         validate_path_for_deletion "$file" || validation_rc=$?
         mole_rc_timeout_or_signal "$validation_rc" && return "$validation_rc"
@@ -865,7 +896,7 @@ remove_file_list() {
             _MOLE_UNINSTALL_UUID_PATH="$file"
             _MOLE_UNINSTALL_UUID_OWNER="$bundle_id"
             is_uninstall_dry_run || container_absent="$app_path"
-            mole_delete "$file" "$use_sudo" "$container_identity" "" "$container_absent" || container_rc=$?
+            mole_delete "$file" "$use_sudo" "${reviewed_identity:-$container_identity}" "" "$container_absent" || container_rc=$?
             mole_rc_timeout_or_signal "$container_rc" && return "$container_rc"
             [[ $container_rc -ne 0 ]] || count=$((count + 1))
             continue
@@ -929,10 +960,21 @@ remove_file_list() {
         # queue it behind unrelated Trash batch work after that check.
         if [[ "$launch_agent" == true ]]; then
             local delete_rc=0
-            mole_delete "$file" "$use_sudo" "$launch_agent_identity" \
+            mole_delete "$file" "$use_sudo" "${reviewed_identity:-$launch_agent_identity}" \
                 "$launch_agent_sha256" "$launch_absent_path" || delete_rc=$?
             mole_rc_timeout_or_signal "$delete_rc" && return "$delete_rc"
             [[ $delete_rc -eq 0 ]] && count=$((count + 1))
+            continue
+        fi
+
+        # Graphical review has already captured the identity before the bundle
+        # move. Hand it to the checked sink, which rejects replacement objects
+        # and a reinstalled app. A fresh batch snapshot would lose that proof.
+        if [[ -n "$reviewed_identity" ]]; then
+            local reviewed_rc=0
+            mole_delete "$file" "$use_sudo" "$reviewed_identity" "" "$app_path" || reviewed_rc=$?
+            mole_rc_timeout_or_signal "$reviewed_rc" && return "$reviewed_rc"
+            [[ $reviewed_rc -ne 0 ]] || count=$((count + 1))
             continue
         fi
 
@@ -1634,7 +1676,16 @@ uninstall_live_bundle_has_other_install() {
     local -a live_records=()
     local -a live_paths=()
     local result=1
+    local -a media_prune=() app_prune=()
+    if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+        media_prune=(\( -iname '*.musiclibrary' -o -iname '*.tvlibrary' -o -iname '*.videoslibrary' -o -iname '*.photoslibrary' \) -prune -o)
+        app_prune=(-prune)
+    fi
     for root in "${live_roots[@]+"${live_roots[@]}"}"; do
+        if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]] && ! _mole_uninstall_gui_allows_probe "$root"; then
+            scan_indeterminate=true
+            continue
+        fi
         # Default find does not traverse a symlink used as its starting root.
         # An empty listing there cannot prove that no sibling app survives.
         if [[ -L "$root" ]]; then
@@ -1654,7 +1705,8 @@ uninstall_live_bundle_has_other_install() {
         _uninstall_materialize_complete_find0 "$scan_file" \
             "$deadline_seconds" "$root" -maxdepth 3 \
             \( -type d -name '.*' ! -iname '*.app' ! -path "$root" -prune \) -o \
-            \( \( -type d -o -type l \) -iname '*.app' \) || scan_rc=$?
+            "${media_prune[@]+"${media_prune[@]}"}" \
+            \( \( -type d -o -type l \) -iname '*.app' "${app_prune[@]+"${app_prune[@]}"}" \) || scan_rc=$?
         if [[ $scan_rc -eq $MOLE_UNINSTALL_SCAN_PARTIAL ]]; then
             debug_log "Sibling application root scan incomplete (exit $scan_rc): $(mole_terminal_safe_text "$root")"
             # Unreadable subpaths under an app root. The apps this listing did
@@ -2234,7 +2286,7 @@ _batch_scan_app_details_impl() {
         _batch_scan_stage="application size check"
         local app_size_kb="0"
         local app_size_rc=0
-        if ! mole_sizing_would_ask_for_app_data "$app_path"; then
+        if [[ "${_MOLE_STRATA_GUI:-}" != 1 ]] && ! mole_sizing_would_ask_for_app_data "$app_path"; then
             app_size_kb=$(get_path_size_kb "$app_path") || app_size_rc=$?
         fi
         mole_rc_timeout_or_signal "$app_size_rc" && return "$app_size_rc"

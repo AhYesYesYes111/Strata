@@ -104,7 +104,9 @@ _uninstall_prepare_data_review() {
         _review_app_sizes[i]="$total"
         i=$((i + 1))
     done
-    _uninstall_apply_data_selection
+    # The desktop presents path choices without sizes. Measuring even a
+    # confirmed app-owned directory can enter a protected media library.
+    [[ "${1:-}" == classify-only ]] || _uninstall_apply_data_selection
 }
 
 _uninstall_apply_data_selection() {

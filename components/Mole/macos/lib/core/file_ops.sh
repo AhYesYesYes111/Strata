@@ -19,6 +19,8 @@ readonly MOLE_ERR_PRIVACY_DENIED=14
 readonly MOLE_ERR_MUTABLE_PARENT=15
 readonly MOLE_ERR_OWNER_UNVERIFIED=16
 readonly MOLE_ERR_APP_REAPPEARED=17
+readonly MOLE_ERR_APP_RUNNING=18
+readonly MOLE_ERR_PROCESS_STATE=19
 
 # Ensure dependencies are loaded
 _MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -2385,7 +2387,7 @@ _mole_report_unverified_delete() {
 # every call for forensic review. Designed for destructive paths where undo
 # matters (e.g. uninstall). Not used by cache-clean paths.
 #
-# Usage: mole_delete <path> [needs_sudo=false] [expected_dev_inode_mtime] [expected_file_sha256] [expected_absent_path]
+# Usage: mole_delete <path> [needs_sudo=false] [expected_dev_inode_mtime] [expected_file_sha256] [expected_absent_path] [require_quit_bundle=false]
 #
 # Environment:
 #   MOLE_DELETE_MODE      "permanent" (default) or "trash"; other values fail
@@ -2410,6 +2412,11 @@ mole_delete() {
     local expected_file_sha256="${4:-}"
     local expected_absent_path="${5:-}"
     local mode="${MOLE_DELETE_MODE:-permanent}"
+    local _mole_require_quit_bundle=""
+    if [[ "${6:-false}" == true ]]; then
+        [[ "$mode" == trash && -n "$expected_identity" && -d "$path" ]] || return 1
+        _mole_require_quit_bundle="$path"
+    fi
 
     [[ -z "$path" ]] && return 1
 
@@ -2428,6 +2435,7 @@ mole_delete() {
 
     # Nothing to do if path does not exist (but a broken symlink still counts).
     if [[ ! -e "$path" && ! -L "$path" ]]; then
+        [[ -z "$_mole_require_quit_bundle" ]] || return 1
         return 0
     fi
 
@@ -2467,7 +2475,8 @@ mole_delete() {
     # never lies about a multi-GB delete by recording it as 0KB.
     local size_kb="unknown"
     local skip_size_probe=false
-    if [[ "${MOLE_UNINSTALL_MODE:-0}" == "1" ]] && mole_sizing_would_ask_for_app_data "$path"; then
+    if [[ "${MOLE_UNINSTALL_MODE:-0}" == 1 ]] &&
+        { [[ "${_MOLE_STRATA_GUI:-}" == 1 ]] || mole_sizing_would_ask_for_app_data "$path"; }; then
         skip_size_probe=true
     fi
     if [[ -e "$path" && "$skip_size_probe" != "true" ]]; then
@@ -2607,6 +2616,10 @@ mole_delete() {
             log_operation "${MOLE_CURRENT_COMMAND:-uninstall}" "TRASHED" "$path" "${size_kb}KB"
             return 0
         fi
+        if [[ $trash_rc -eq $MOLE_ERR_APP_RUNNING || $trash_rc -eq $MOLE_ERR_PROCESS_STATE ]]; then
+            log_operation uninstall SKIPPED "$path" "could not confirm app was idle"
+            return "$trash_rc"
+        fi
         if [[ $trash_rc -eq $MOLE_ERR_PRIVACY_DENIED ]]; then
             _mole_record_uninstall_refusal "$path" access-denied
             _mole_delete_log "trash" "$size_kb" "privacy-denied" "$path"
@@ -2742,6 +2755,23 @@ _mole_path_requires_direct_trash() {
     return 1
 }
 
+# Check executable paths, including embedded helpers and shared runtime names.
+# Arguments can mention arbitrary app bundles and do not establish ownership.
+_mole_require_bundle_idle() {
+    local path="$1" physical table row executable table_complete=false
+    physical=$(cd -P "$path" && pwd -P) || return "$MOLE_ERR_PROCESS_STATE"
+    table=$(ps -axo pid=,comm= 2> /dev/null) || return "$MOLE_ERR_PROCESS_STATE"
+    while IFS= read -r row; do
+        [[ "$row" =~ ^[[:space:]]*([0-9]+)[[:space:]]+(/.*)$ ]] || continue
+        executable="${BASH_REMATCH[2]}"
+        if [[ "${BASH_REMATCH[1]}" == 1 && "$executable" == /sbin/launchd ]]; then table_complete=true; fi
+        if [[ "$executable" == "$path/"* || "$executable" == "$physical/"* ]]; then
+            return "$MOLE_ERR_APP_RUNNING"
+        fi
+    done <<< "$table"
+    [[ "$table_complete" == true ]] || return "$MOLE_ERR_PROCESS_STATE"
+}
+
 # Refresh the process evidence for one Trash target, then rebind its physical
 # identity. The process table may be reused during discovery, but a distinct app
 # can start before a later item reaches the move sink; stale evidence must never
@@ -2753,6 +2783,9 @@ _mole_trash_target_still_safe() {
     local expected_target_id="${4:-}"
     local expected_file_sha256="${5:-}"
 
+    if [[ "${_mole_require_quit_bundle:-}" == "$path" ]]; then
+        _mole_require_bundle_idle "$path" || return $?
+    fi
     _mole_reset_process_snapshot
     local live_cache_guard_rc=0
     _mole_should_refuse_live_user_cache_path "$path" || live_cache_guard_rc=$?
@@ -2860,7 +2893,12 @@ _mole_move_to_trash() {
     if [[ -n "${MOLE_TEST_TRASH_DIR:-}" ]] &&
         [[ "${MOLE_TEST_MODE:-0}" == "1" || "${MOLE_TEST_NO_AUTH:-0}" == "1" ]]; then
         mkdir -p "$MOLE_TEST_TRASH_DIR" 2> /dev/null || return 1
-        local dest="$MOLE_TEST_TRASH_DIR/$(basename "$path").$$.$(date +%s 2> /dev/null || echo 0)"
+        local dest_base="$MOLE_TEST_TRASH_DIR/${path##*/}.$$" suffix=0
+        local dest="$dest_base"
+        while [[ -e "$dest" || -L "$dest" ]]; do
+            suffix=$((suffix + 1))
+            dest="$dest_base.$suffix"
+        done
         _mole_trash_target_still_safe "$path" "$expected_parent" \
             "$expected_parent_id" "$expected_target_id" "$expected_file_sha256" || return $?
         _mole_owned_path_still_valid "$path" \
@@ -2897,6 +2935,7 @@ _mole_move_to_trash() {
                 "$expected_target_id" "$expected_file_sha256" \
                 "$expected_absent_path" || finder_rc=$?
             [[ $finder_rc -eq 0 ]] && return 0
+            if [[ $finder_rc -eq $MOLE_ERR_APP_RUNNING || $finder_rc -eq $MOLE_ERR_PROCESS_STATE ]]; then return "$finder_rc"; fi
             mole_rc_timeout_or_signal "$finder_rc" && return "$finder_rc"
         fi
         return "$direct_rc"
@@ -3256,6 +3295,13 @@ _mole_move_path_to_user_trash() {
                 ;;
         esac
         return 1
+    fi
+    if [[ "${_mole_require_quit_bundle:-}" == "$path" && -e "$path" && -e "$dest" ]]; then
+        # The original may already be safely in Trash while an updater has
+        # installed a new bundle at its path. Let the caller report partial.
+        local destination_identity
+        destination_identity=$("$STAT_BSD" -f%d:%i "$dest" 2> /dev/null) || return 1
+        [[ "$destination_identity" != "$expected_target_id" ]] || return 0
     fi
     if [[ -e "$path" || -L "$path" ]] || [[ ! -e "$dest" && ! -L "$dest" ]]; then
         debug_log "Failed to move path directly without overwriting destination: $path -> $dest"

@@ -55,7 +55,7 @@ The same menu puts **FineTune** within reach. Turn down a single app, route its 
   <img src="docs/img/strata-menu-en.webp" width="344" alt="Strata’s menu bar panel with sample hardware readings, output devices, and separate volume sliders for Music and Safari">
 </p>
 
-**Apps** lists installed app versions and bundle sizes, and can reveal apps in Finder. **Maintain** previews maintenance tasks and shows why tasks are skipped. [Desktop guide (简体中文)](native/MoleDesktop/README.md)
+**Apps** lists installed versions and bundle sizes and can reveal an app in Finder. In builds from source, click **Size** to show the largest apps first. Choose **Uninstall** to review the app and its related files. Select any personal data you want to remove, then confirm to move the selected items to the Trash. **Maintain** previews maintenance tasks and shows why tasks are skipped. [Desktop guide (简体中文)](native/MoleDesktop/README.md)
 
 ## Install on macOS
 

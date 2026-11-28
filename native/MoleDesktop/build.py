@@ -27,8 +27,8 @@ usage_descriptions = {
         "Measure the disk space used by the Photos library you choose in Disk Analysis.",
         "测量你在磁盘分析中选择的照片图库所占的空间。"),
     "NSAppleEventsUsageDescription": (
-        "During cleanup, Mole checks which apps are running to protect data that is in use.",
-        "清理时，Mole 会核对正在运行的应用，保护仍在使用的数据。"),
+        "Strata checks which apps are running during cleanup and uses Finder to move confirmed uninstall items to the Trash.",
+        "清理时，Strata 会核对正在运行的应用。卸载时，Strata 可通过访达将已确认的项目移到废纸篓。"),
 }
 
 # macOS can attribute the embedded mixer's requests to the enclosing app.
@@ -111,7 +111,7 @@ def build(finetune_app=None, *, without_finetune=False, finetune_packages=None, 
         mole_source = repo / "components/Mole/macos"
         shutil.copy(mole_source / "mole", cli)
         shutil.copytree(mole_source / "lib", cli / "lib", copy_function=shutil.copy)
-        for name in ("clean", "optimize"):
+        for name in ("clean", "optimize", "uninstall", "desktop-uninstall"):
             shutil.copy(mole_source / f"bin/{name}.sh", cli / "bin")
         shutil.copy(repo / "LICENSE", resources)
         if finetune_app:

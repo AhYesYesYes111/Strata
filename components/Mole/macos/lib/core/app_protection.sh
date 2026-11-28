@@ -818,6 +818,35 @@ _mole_uninstall_versioned_product_matches() {
     [[ "$version" =~ ^[0-9]{4}(\.[0-9]+)+$ ]]
 }
 
+# GUI previews have no directory grants for unrelated apps. Reject a protected
+# name before inspecting it, and reject a symlink before looking below it.
+_mole_uninstall_gui_allows_probe() {
+    [[ "${_MOLE_STRATA_GUI:-}" == 1 ]] || return 0
+    local path="$1" relative="${1#/}" prefix="" part lower
+    if [[ "$path" == "$HOME/"* ]]; then
+        relative="${path#"$HOME"/}"
+        prefix="$HOME"
+    fi
+    mole_ascii_lowercase lower "$relative"
+    case "/$lower/" in
+        */../* | */./* | *//* | /music/* | /library/music/* | /library/itunes/* | /library/medialibrary/* | \
+            */application\ support/music/* | */application\ support/itunes/* | */application\ support/medialibrary/* | \
+            */com.apple.music/* | */com.apple.itunes/* | */com.apple.itunescloud/* | */com.apple.itunescloudd/* | \
+            */com.apple.amplibraryagent/* | */com.apple.ampartworkagent/* | */com.apple.medialibraryservice/* | \
+            *.musiclibrary/* | *.tvlibrary/* | *.videoslibrary/* | *.photoslibrary/* | *.photolibrary/* | *.aplibrary/*)
+            return 1
+            ;;
+    esac
+    while [[ -n "$relative" ]]; do
+        part="${relative%%/*}"
+        prefix="$prefix/$part"
+        [[ ! -L "$prefix" ]] || return 1
+        [[ "$relative" == */* ]] || break
+        relative="${relative#*/}"
+    done
+    return 0
+}
+
 # Materialize a completed, bounded find before any uninstall plan consumes it.
 # Process substitution hides the producer status and can expose a partial
 # prefix after timeout. A failed ordinary find therefore contributes no
@@ -830,6 +859,7 @@ _mole_uninstall_materialize_find0() {
     shift
 
     : > "$output_file" || return 1
+    _mole_uninstall_gui_allows_probe "$1" || return 0
     local scan_timeout="$MOLE_TIMEOUT_MEDIUM_PROBE_SEC"
     if [[ -n "${_MOLE_UNINSTALL_DISCOVERY_DEADLINE:-}" ]]; then
         scan_timeout=$(_mole_timeout_with_deadline "$scan_timeout" \
@@ -931,6 +961,26 @@ find_vendor_nested_app_paths() {
     local -a matched_paths=()
     local root candidate parent_dir parent_base parent_lower child_base child_lower
     for root in "$@"; do
+        if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+            _mole_uninstall_gui_allows_probe "$root" || continue
+            [[ -d "$root" && ! -L "$root" ]] || continue
+            # A name-only expansion lists the root once. Check the vendor before
+            # opening it, so another app's private caches are never walked.
+            for parent_dir in "$root"/*; do
+                mole_ascii_lowercase parent_lower "${parent_dir##*/}"
+                [[ "$parent_lower" == "$vendor_lower" ]] || continue
+                _mole_uninstall_gui_allows_probe "$parent_dir" || continue
+                [[ ! -L "$parent_dir" && -d "$parent_dir" ]] || continue
+                for candidate in "$parent_dir"/*; do
+                    mole_ascii_lowercase child_lower "${candidate##*/}"
+                    _mole_uninstall_name_variant_matches "$child_lower" \
+                        "$app_lower" "$nospace_lower" "$hyphen_lower" "$underscore_lower" "$product_lower" || continue
+                    _mole_uninstall_gui_allows_probe "$candidate" || continue
+                    [[ ! -L "$candidate" && -d "$candidate" ]] && matched_paths+=("$candidate")
+                done
+            done
+            continue
+        fi
         [[ -d "$root" ]] || continue
         local scan_rc=0
         _mole_uninstall_materialize_find0 "$scan_file" "$root" \
@@ -1597,7 +1647,8 @@ find_app_files() {
     # "${arr[@]}" expansion as an unbound variable, so use the +-guard idiom.
     for p in "${user_patterns[@]+"${user_patterns[@]}"}"; do
         local expanded_path="${p/#\~/$HOME}"
-        # Skip if path doesn't exist
+        # Check GUI privacy boundaries before the existence probe.
+        _mole_uninstall_gui_allows_probe "$expanded_path" || continue
         [[ ! -e "$expanded_path" ]] && continue
 
         # Safety check: Skip if path ends with a common directory name (indicates empty app_name/bundle_id)
@@ -1667,9 +1718,14 @@ find_app_files() {
     # find -name pattern. Without this, a bundle id containing glob metachars
     # (* ? [) or path separators could over-match unrelated user containers.
     if [[ "$bundle_id_valid" == "true" ]]; then
-        [[ -f ~/Library/Preferences/"$bundle_id".plist ]] && files_to_clean+=("$HOME/Library/Preferences/$bundle_id.plist")
-        [[ -d ~/Library/Preferences/"$bundle_id" ]] && files_to_clean+=("$HOME/Library/Preferences/$bundle_id")
-        if [[ -d ~/Library/Preferences/ByHost ]]; then
+        local preference_domain="$HOME/Library/Preferences/$bundle_id"
+        if _mole_uninstall_gui_allows_probe "$preference_domain.plist" && [[ -f "$preference_domain.plist" ]]; then
+            files_to_clean+=("$preference_domain.plist")
+        fi
+        if _mole_uninstall_gui_allows_probe "$preference_domain" && [[ -d "$preference_domain" ]]; then
+            files_to_clean+=("$preference_domain")
+        fi
+        if _mole_uninstall_gui_allows_probe "$HOME/Library/Preferences/ByHost" && [[ -d ~/Library/Preferences/ByHost ]]; then
             discovery_scan_rc=0
             _mole_uninstall_materialize_find0 "$discovery_scan_file" \
                 "$HOME/Library/Preferences/ByHost" -maxdepth 1 -type f \
@@ -1687,37 +1743,26 @@ find_app_files() {
 
         # NSURLSession download caches
         local nsurlsession_dl="$HOME/Library/Caches/com.apple.nsurlsessiond/Downloads/$bundle_id"
-        [[ -d "$nsurlsession_dl" ]] && files_to_clean+=("$nsurlsession_dl")
-
-        # Group Containers (special handling)
-        if [[ -d ~/Library/Group\ Containers ]]; then
-            discovery_scan_rc=0
-            _mole_uninstall_materialize_find0 "$discovery_scan_file" \
-                "$HOME/Library/Group Containers" -maxdepth 1 -type d \
-                -print0 || discovery_scan_rc=$?
-            if [[ $discovery_scan_rc -ne 0 ]]; then
-                rm -f -- "$discovery_scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
-                return "$discovery_scan_rc"
-            fi
-            while IFS= read -r -d '' container; do
-                if mole_name_has_bundle_id_boundary "$container" "$bundle_id"; then
-                    files_to_clean+=("$container")
-                fi
-            done < "$discovery_scan_file"
+        if _mole_uninstall_gui_allows_probe "$nsurlsession_dl" && [[ -d "$nsurlsession_dl" ]]; then
+            files_to_clean+=("$nsurlsession_dl")
         fi
 
-        # App extensions often use bundle-id-derived directories rather than the
-        # main bundle id exactly, for example share extensions or file providers.
-        local -a derived_bundle_roots=(
-            "$HOME/Library/Application Scripts"
-            "$HOME/Library/Containers"
-            "$HOME/Library/Application Support/FileProvider"
-        )
-        local derived_root=""
-        local derived_path=""
-        local existing_path=""
-        local already_added=false
-        for derived_root in "${derived_bundle_roots[@]}"; do
+        # Match immediate directory names before testing their type. Looking
+        # inside every sandbox or group can itself request privacy access.
+        local derived_root derived_path
+        for derived_root in "$HOME/Library/Group Containers" "$HOME/Library/Application Scripts" \
+            "$HOME/Library/Containers" "$HOME/Library/Application Support/FileProvider"; do
+            if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+                _mole_uninstall_gui_allows_probe "$derived_root" || continue
+                [[ -d "$derived_root" && ! -L "$derived_root" ]] || continue
+                for derived_path in "$derived_root"/*; do
+                    mole_name_has_bundle_id_boundary "$derived_path" "$bundle_id" || continue
+                    _mole_uninstall_gui_allows_probe "$derived_path" || continue
+                    [[ ! -L "$derived_path" && -d "$derived_path" ]] || continue
+                    files_to_clean+=("$derived_path")
+                done
+                continue
+            fi
             [[ -d "$derived_root" ]] || continue
             discovery_scan_rc=0
             _mole_uninstall_materialize_find0 "$discovery_scan_file" \
@@ -1728,22 +1773,13 @@ find_app_files() {
             fi
             while IFS= read -r -d '' derived_path; do
                 mole_name_has_bundle_id_boundary "$derived_path" "$bundle_id" || continue
-                already_added=false
-                if [[ ${#files_to_clean[@]} -gt 0 ]]; then
-                    for existing_path in "${files_to_clean[@]}"; do
-                        if [[ "$existing_path" == "$derived_path" ]]; then
-                            already_added=true
-                            break
-                        fi
-                    done
-                fi
-                [[ "$already_added" == "true" ]] || files_to_clean+=("$derived_path")
+                files_to_clean+=("$derived_path")
             done < "$discovery_scan_file"
         done
     fi
 
     # UUID container names carry no app identity; their owner metadata does.
-    if [[ "$bundle_id_valid" == true && -d "$HOME/Library/Containers" ]]; then
+    if [[ "${_MOLE_STRATA_GUI:-}" != 1 && "$bundle_id_valid" == true && -d "$HOME/Library/Containers" ]]; then
         discovery_scan_rc=0
         _mole_uninstall_materialize_find0 "$discovery_scan_file" \
             "$HOME/Library/Containers" -mindepth 1 -maxdepth 1 -type d -print0 || discovery_scan_rc=$?
@@ -1768,8 +1804,22 @@ find_app_files() {
     # registries directly, without traversing unrelated browser profile data.
     if [[ "$bundle_id_valid" == true && "$app_path" == /*.app ]]; then
         local hosts_root manifest manifest_rc
-        for hosts_root in "$HOME/Library/Application Support/"*/NativeMessagingHosts \
-            "$HOME/Library/Application Support/"*/*/NativeMessagingHosts; do
+        local -a hosts_roots=()
+        if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+            # Only browser registries can establish a native host relationship.
+            # Expanding */*/NativeMessagingHosts opens every first-level app
+            # directory, including media services unrelated to the selection.
+            local browser
+            for browser in "Google/Chrome" "Google/Chrome Beta" "Google/Chrome Dev" "Google/Chrome Canary" \
+                Chromium "BraveSoftware/Brave-Browser" "Microsoft Edge" "Microsoft Edge Beta" Mozilla Vivaldi; do
+                hosts_roots+=("$HOME/Library/Application Support/$browser/NativeMessagingHosts")
+            done
+        else
+            hosts_roots=("$HOME/Library/Application Support/"*/NativeMessagingHosts \
+                "$HOME/Library/Application Support/"*/*/NativeMessagingHosts)
+        fi
+        for hosts_root in "${hosts_roots[@]+"${hosts_roots[@]}"}"; do
+            _mole_uninstall_gui_allows_probe "$hosts_root" || continue
             [[ -d "$hosts_root" && ! -L "$hosts_root" ]] || continue
             discovery_scan_rc=0
             _mole_uninstall_materialize_find0 "$discovery_scan_file" \
@@ -1794,11 +1844,11 @@ find_app_files() {
     # Shared file lists (recent documents etc.). Keep the root exact: only
     # per-app ApplicationRecentDocuments files named by bundle id are owned by
     # the uninstall target.
-    if [[ "$bundle_id_valid" == "true" ]] &&
-        [[ -d "$HOME/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments" ]]; then
+    local recent_documents="$HOME/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"
+    if [[ "$bundle_id_valid" == "true" ]] && _mole_uninstall_gui_allows_probe "$recent_documents" && [[ -d "$recent_documents" ]]; then
         discovery_scan_rc=0
         _mole_uninstall_materialize_find0 "$discovery_scan_file" \
-            "$HOME/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments" \
+            "$recent_documents" \
             -maxdepth 1 -type f \
             \( -name "${bundle_id}.sfl2" -o -name "${bundle_id}.sfl3" -o -name "${bundle_id}.sfl4" \) \
             -print0 || discovery_scan_rc=$?
@@ -1836,9 +1886,10 @@ find_app_files() {
                 "$HOME/Library/HTTPStorages/$embedded_id.binarycookies" \
                 "$HOME/Library/Preferences/$embedded_id.plist" \
                 "$HOME/Library/WebKit/$embedded_id"; do
+                _mole_uninstall_gui_allows_probe "$embedded_candidate" || continue
                 [[ -e "$embedded_candidate" ]] && files_to_clean+=("$embedded_candidate")
             done
-            if [[ -d "$HOME/Library/Preferences/ByHost" ]]; then
+            if _mole_uninstall_gui_allows_probe "$HOME/Library/Preferences/ByHost" && [[ -d "$HOME/Library/Preferences/ByHost" ]]; then
                 discovery_scan_rc=0
                 _mole_uninstall_materialize_find0 "$discovery_scan_file" \
                     "$HOME/Library/Preferences/ByHost" -maxdepth 1 -type f \
@@ -1857,7 +1908,7 @@ find_app_files() {
     # Exact app-path ownership also covers agents with unrelated labels. Scan
     # once, but probe familiar labels first so a crowded directory cannot use
     # the shared deadline before the likely candidates are checked.
-    if [[ -d ~/Library/LaunchAgents ]]; then
+    if _mole_uninstall_gui_allows_probe "$HOME/Library/LaunchAgents" && [[ -d ~/Library/LaunchAgents ]]; then
         local search_agent_name=false
         if [[ ${#app_name} -ge 5 ]] &&
             ! [[ "$app_name" =~ ^(${LAUNCH_AGENT_NAME_COMMON_WORDS})$ ]]; then
@@ -2096,6 +2147,17 @@ find_app_files() {
         # Raycast v2 ships as a separate app (bundle id com.raycast-x.macos);
         # exclude its directories from every v1 "*raycast*" sweep (#1202).
         for dir in "${raycast_dirs[@]}"; do
+            if [[ "${_MOLE_STRATA_GUI:-}" == 1 ]]; then
+                _mole_uninstall_gui_allows_probe "$dir" || continue
+                for p in "$dir"/*; do
+                    local raycast_name
+                    mole_ascii_lowercase raycast_name "${p##*/}"
+                    [[ "$raycast_name" == *raycast* && "$raycast_name" != *raycast-x* ]] || continue
+                    _mole_uninstall_gui_allows_probe "$p" || continue
+                    [[ ! -L "$p" && -d "$p" ]] && files_to_clean+=("$p")
+                done
+                continue
+            fi
             [[ -d "$dir" ]] || continue
             discovery_scan_rc=0
             _mole_uninstall_materialize_find0 "$discovery_scan_file" \
@@ -2114,8 +2176,9 @@ find_app_files() {
         [[ -d "$HOME/Library/Containers/com.raycast.macos.BrowserExtension" ]] && files_to_clean+=("$HOME/Library/Containers/com.raycast.macos.BrowserExtension")
         [[ -d "$HOME/Library/Containers/com.raycast.macos.RaycastAppIntents" ]] && files_to_clean+=("$HOME/Library/Containers/com.raycast.macos.RaycastAppIntents")
 
-        # Cache (deeper search)
-        if [[ -d "$HOME/Library/Caches" ]]; then
+        # The desktop already matched named cache roots above. Only the CLI
+        # offers the additional recursive sweep.
+        if [[ "${_MOLE_STRATA_GUI:-}" != 1 && -d "$HOME/Library/Caches" ]]; then
             discovery_scan_rc=0
             _mole_uninstall_materialize_find0 "$discovery_scan_file" \
                 "$HOME/Library/Caches" -maxdepth 2 -type d -iname "*raycast*" \
@@ -2148,7 +2211,7 @@ find_app_files() {
 
     # CrashReporter plists: named AppName_UUID.plist (not subdirectories)
     local crash_reporter_dir="$HOME/Library/Application Support/CrashReporter"
-    if [[ -d "$crash_reporter_dir" && ${#nospace_name} -ge 3 ]]; then
+    if [[ ${#nospace_name} -ge 3 ]] && _mole_uninstall_gui_allows_probe "$crash_reporter_dir" && [[ -d "$crash_reporter_dir" ]]; then
         discovery_scan_rc=0
         _mole_uninstall_materialize_find0 "$discovery_scan_file" \
             "$crash_reporter_dir" -maxdepth 1 -type f \
@@ -2242,6 +2305,8 @@ get_diagnostic_report_paths_for_app() {
     local nospace_name="${app_name// /}"
 
     [[ -z "$app_path" || -z "$app_name" || -z "$directory" ]] && return 0
+    # Check the original path before cd or stat can enter a redirected folder.
+    _mole_uninstall_gui_allows_probe "$directory" || return 0
     [[ ! -d "$directory" ]] && return 0
 
     if [[ -f "$app_path/Contents/Info.plist" ]]; then
@@ -2265,8 +2330,10 @@ get_diagnostic_report_paths_for_app() {
         prefixes+=("$prefix Helper")
     fi
 
-    local dir_abs
-    dir_abs=$(cd "$directory" 2> /dev/null && pwd -P 2> /dev/null) || return 0
+    local dir_abs="$directory"
+    if [[ "${_MOLE_STRATA_GUI:-}" != 1 || "$directory" != /* ]]; then
+        dir_abs=$(cd "$directory" 2> /dev/null && pwd -P 2> /dev/null) || return 0
+    fi
     local scan_file=""
     scan_file=$(create_temp_file) || return 1
     local scan_rc=0
