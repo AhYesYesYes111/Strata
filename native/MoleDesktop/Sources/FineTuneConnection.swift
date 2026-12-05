@@ -26,21 +26,49 @@ struct FineTuneAudioApp: Decodable, Identifiable, Equatable {
     var selectedDeviceIDs: [String]?
     var boost: Int?
     var eqEnabled: Bool?
+    var eqBandGains: [Double]?
     var pinned: Bool?
     var isActive: Bool?
 }
 
-private struct MixerSnapshot: Decodable, Equatable {
+struct FineTuneEQPreset: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let bandGains: [Double]
+    let isUserPreset: Bool
+}
+
+struct MixerSnapshot: Decodable, Equatable {
     let clientID: String
     let processID: Int32
     let outputs: [FineTuneDevice]
     let inputs: [FineTuneDevice]
-    let apps: [FineTuneAudioApp]
+    var apps: [FineTuneAudioApp]
+    let eqPresets: [FineTuneEQPreset]?
     let appAudioAuthorized: Bool
     let outputPriorityEnabled: Bool?
+
+    // A socket reply may precede newer, queued drag samples. Keep the controls
+    // at their requested positions until the companion has applied those edits.
+    mutating func previewEQ(_ request: MixerRequest) {
+        guard request.targetPID == processID, request.kind == .app,
+              let index = apps.firstIndex(where: { $0.id == request.id }) else { return }
+        switch request.action {
+        case "setEQBand":
+            guard let band = request.band, apps[index].eqBandGains?.indices.contains(band) == true,
+                  let gain = request.value else { return }
+            apps[index].eqBandGains?[band] = gain
+        case "setEQPreset":
+            guard let preset = eqPresets?.first(where: { $0.id == request.presetID }) else { return }
+            apps[index].eqBandGains = preset.bandGains
+        case "setEQEnabled":
+            apps[index].eqEnabled = request.enabled
+        default: break
+        }
+    }
 }
 
-private struct MixerRequest: Encodable {
+struct MixerRequest: Encodable {
     let action: String
     let clientID: String
     let clientPID: Int32
@@ -53,6 +81,19 @@ private struct MixerRequest: Encodable {
     var selectedDeviceIDs: [String]?
     var boost: Int?
     var enabled: Bool?
+    var band: Int?
+    var presetID: String?
+    var name: String?
+
+    func replaces(_ previous: MixerRequest) -> Bool {
+        guard previous.targetPID == targetPID, previous.action == action else { return false }
+        switch action {
+        case "setVolume": return previous.kind == kind && previous.id == id
+        case "setEQBand": return previous.id == id && previous.band == band
+        case "presence", "subscribe": return true
+        default: return false
+        }
+    }
 }
 
 @MainActor
@@ -86,6 +127,13 @@ final class FineTuneConnection: NSObject, ObservableObject {
     var outputs: [FineTuneDevice] { snapshot?.outputs ?? [] }
     var inputs: [FineTuneDevice] { snapshot?.inputs ?? [] }
     var apps: [FineTuneAudioApp] { snapshot?.apps ?? [] }
+    var eqPresets: [FineTuneEQPreset] { snapshot?.eqPresets ?? [] }
+    func canEditEQ(_ app: FineTuneAudioApp) -> Bool {
+        guard appAudioAuthorized, snapshot?.eqPresets != nil, app.eqEnabled != nil,
+              let gains = app.eqBandGains, gains.count == 10 else { return false }
+        return gains.allSatisfy { (-12...12).contains($0) }
+    }
+
     var appAudioAuthorized: Bool { snapshot?.appAudioAuthorized == true }
     var outputPriorityEnabled: Bool? { snapshot?.outputPriorityEnabled }
 
@@ -223,7 +271,7 @@ final class FineTuneConnection: NSObject, ObservableObject {
 
     private func receive(_ data: Data) {
         guard started, showing,
-              let value = try? JSONDecoder().decode(MixerSnapshot.self, from: data),
+              var value = try? JSONDecoder().decode(MixerSnapshot.self, from: data),
               value.clientID == clientID, value.processID == peer?.processIdentifier else { return }
         awaitingStartupPID = nil
         // An update can replace the bundle on disk while its old process is
@@ -237,6 +285,7 @@ final class FineTuneConnection: NSObject, ObservableObject {
             return
         }
         lastResponse = ProcessInfo.processInfo.systemUptime
+        for request in pending { value.previewEQ(request) }
         if snapshot != value { snapshot = value }
         attemptedAutomaticLaunch = true
         update(.ready)
@@ -319,21 +368,40 @@ final class FineTuneConnection: NSObject, ObservableObject {
     func setEQEnabled(appID: String, enabled: Bool) { send("setEQEnabled", kind: .app, id: appID, enabled: enabled) }
     func setPinned(appID: String, pinned: Bool) { send("setPinned", kind: .app, id: appID, enabled: pinned) }
     func setOutputPriority(_ enabled: Bool) { send("setOutputPriority", enabled: enabled) }
-    func openAppEQ(appID: String) { send("openAppEQ", kind: .app, id: appID) }
+    func setEQBand(appID: String, bandIndex: Int, gain: Double) {
+        guard (0..<10).contains(bandIndex), (-12...12).contains(gain) else { return }
+        send("setEQBand", kind: .app, id: appID, value: gain, band: bandIndex)
+    }
+    func setEQPreset(appID: String, presetID: String) {
+        send("setEQPreset", kind: .app, id: appID, presetID: presetID)
+    }
+    func saveEQPreset(appID: String, name: String) {
+        send("saveEQPreset", kind: .app, id: appID, name: name)
+    }
+    func renameEQPreset(appID: String, presetID: String, name: String) {
+        send("renameEQPreset", kind: .app, id: appID, presetID: presetID, name: name)
+    }
+    func deleteEQPreset(appID: String, presetID: String) {
+        send("deleteEQPreset", kind: .app, id: appID, presetID: presetID)
+    }
     func openEditor() { send("openEditor") }
     func openMixer() { send("openMixer") }
     func openSettings() { send("openSettings") }
 
     private func send(_ action: String, kind: FineTuneKind? = nil, id: String? = nil,
                       value: Double? = nil, muted: Bool? = nil, deviceID: String? = nil,
-                      selectedDeviceIDs: [String]? = nil, boost: Int? = nil, enabled: Bool? = nil) {
+                      selectedDeviceIDs: [String]? = nil, boost: Int? = nil, enabled: Bool? = nil,
+                      band: Int? = nil, presetID: String? = nil, name: String? = nil) {
         guard let peer, !peer.isTerminated, !peerLacksVisibilityFilter || action == "detach" else { return }
         let request = MixerRequest(action: action, clientID: clientID, clientPID: ProcessInfo.processInfo.processIdentifier,
                                    targetPID: peer.processIdentifier, kind: kind, id: id, value: value,
                                    muted: muted, deviceID: deviceID, selectedDeviceIDs: selectedDeviceIDs,
-                                   boost: boost, enabled: enabled)
-        if let last = pending.last, last.targetPID == request.targetPID, last.action == action,
-           (action == "setVolume" && last.kind == kind && last.id == id || action == "presence" || action == "subscribe") {
+                                   boost: boost, enabled: enabled, band: band, presetID: presetID, name: name)
+        if var preview = snapshot {
+            preview.previewEQ(request)
+            if snapshot != preview { snapshot = preview }
+        }
+        if let last = pending.last, request.replaces(last) {
             pending[pending.count - 1] = request
         } else {
             pending.append(request)

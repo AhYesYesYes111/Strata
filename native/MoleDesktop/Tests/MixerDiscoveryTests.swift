@@ -4,6 +4,7 @@ import AppKit
 enum MixerDiscoveryTests {
     @MainActor
     static func main() async throws {
+        try equalizerSnapshotAndEdits()
         let fm = FileManager.default
         // Keep the fixture's socket path within sockaddr_un.sun_path.
         let temp = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
@@ -43,6 +44,54 @@ enum MixerDiscoveryTests {
         try Data().write(to: directory)
         precondition(MixerSocketDirectory(path: directory.path) { _ in } == nil)
         print("PASS mixer discovery, directory replacement and polling fallback")
+    }
+
+    private static func equalizerSnapshotAndEdits() throws {
+        let flat = Array(repeating: 0.0, count: 10)
+        let bass = [6.0, 4, 2, 0, 0, 0, 0, 0, 0, 0]
+        var app: [String: Any] = [
+            "id": "music", "name": "Music", "volume": 0.5, "muted": false,
+            "isMultiDevice": false, "eqEnabled": true
+        ]
+        var reply: [String: Any] = [
+            "clientID": "client", "processID": 5, "inputs": [], "outputs": [], "apps": [app],
+            "appAudioAuthorized": true, "outputPriorityEnabled": true
+        ]
+        func decodeReply() throws -> MixerSnapshot {
+            try JSONDecoder().decode(MixerSnapshot.self, from: JSONSerialization.data(withJSONObject: reply))
+        }
+
+        let legacy = try decodeReply()
+        precondition(legacy.apps[0].volume == 0.5 && legacy.apps[0].eqEnabled == true)
+        precondition(legacy.apps[0].eqBandGains == nil && legacy.eqPresets == nil)
+
+        app["eqBandGains"] = flat
+        var otherApp = app
+        otherApp["id"] = "browser"
+        reply["apps"] = [app, otherApp]
+        reply["eqPresets"] = [["id": "bass", "name": "Bass", "bandGains": bass, "isUserPreset": false]]
+        var current = try decodeReply()
+        precondition(current.eqPresets?.first?.bandGains == bass && current.apps[0].eqBandGains == flat)
+
+        func band(_ index: Int, _ gain: Double, appID: String = "music", peer: Int32 = 5) -> MixerRequest {
+            MixerRequest(action: "setEQBand", clientID: "client", clientPID: 1, targetPID: peer,
+                         kind: .app, id: appID, value: gain, band: index)
+        }
+        let first = band(0, 1)
+        let latest = band(0, 2)
+        let treble = band(9, -3)
+        let preset = MixerRequest(action: "setEQPreset", clientID: "client", clientPID: 1,
+                                  targetPID: 5, kind: .app, id: "music", presetID: "bass")
+        precondition(latest.replaces(first))
+        precondition(!treble.replaces(first) && !band(0, 2, appID: "browser").replaces(first))
+        precondition(!band(0, 2, peer: 6).replaces(first) && !latest.replaces(preset))
+
+        // The first bass edit precedes the preset and must be overwritten. The
+        // treble drag follows the preset and must survive an older socket reply.
+        for edit in [latest, preset, treble] { current.previewEQ(edit) }
+        precondition(current.apps[0].eqBandGains == [6, 4, 2, 0, 0, 0, 0, 0, 0, -3])
+        precondition(current.apps[1].eqBandGains == flat)
+        print("PASS EQ snapshot compatibility, targeted drag coalescing and pending edit order")
     }
 
     @MainActor

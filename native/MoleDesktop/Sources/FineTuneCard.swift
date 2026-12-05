@@ -5,6 +5,7 @@ struct FineTuneCard: View {
     @ObservedObject private var audio = FineTuneConnection.shared
     @State private var showInputs = false
     @State private var showInactive = false
+    @State private var equalizerAppID: String?
 
     private var kind: FineTuneKind { showInputs ? .input : .output }
     private var devices: [FineTuneDevice] { showInputs ? audio.inputs : audio.outputs }
@@ -159,6 +160,19 @@ struct FineTuneCard: View {
             }
             outputSelector(app)
         }
+        .popover(isPresented: Binding(
+            get: { equalizerAppID == app.id },
+            set: { if !$0 { closeEqualizer(for: app.id) } }
+        ), attachmentAnchor: .rect(.bounds), arrowEdge: .trailing) {
+            if #available(macOS 15.4, *) {
+                FineTuneEqualizer(app: app, onClose: { closeEqualizer(for: app.id) })
+            }
+        }
+        .onDisappear { closeEqualizer(for: app.id) }
+    }
+
+    private func closeEqualizer(for id: String) {
+        if equalizerAppID == id { equalizerAppID = nil }
     }
 
     private func appOptions(_ app: FineTuneAudioApp) -> some View {
@@ -174,13 +188,17 @@ struct FineTuneCard: View {
                 }
             }
             if let eqEnabled = app.eqEnabled {
-                Menu(tr("均衡器", "Equalizer")) {
+                if audio.canEditEQ(app) {
+                    Button {
+                        equalizerAppID = app.id
+                    } label: {
+                        Label(tr("均衡器…", "Equalizer…"), systemImage: "slider.vertical.3")
+                    }
+                } else {
                     Toggle(tr("启用均衡器", "Enable equalizer"), isOn: Binding(get: { eqEnabled }, set: {
                         audio.setEQEnabled(appID: app.id, enabled: $0)
                     }))
-                    Button(tr("编辑频段与预设…", "Edit Bands and Presets…")) {
-                        openCompanion { audio.openAppEQ(appID: app.id) }
-                    }
+                    Text(tr("使用新版 FineTune 可编辑频段", "Update FineTune to edit EQ bands"))
                 }
             }
             if let pinned = app.pinned {

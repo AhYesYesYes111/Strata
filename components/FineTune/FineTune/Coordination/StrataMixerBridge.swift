@@ -56,6 +56,9 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
         let selectedDeviceIDs: [String]?
         let boost: Int?
         let enabled: Bool?
+        let band: Int?
+        let presetID: String?
+        let name: String?
     }
 
     private func receive(_ data: Data, peerPID: pid_t) -> Data? {
@@ -206,8 +209,20 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
         let boost: Int
         let selectedDeviceIDs: [String]
         let eqEnabled: Bool
+        let eqBandGains: [Float]
         let pinned: Bool
         let isActive: Bool
+    }
+
+    private struct Preset: Encodable {
+        let id: String
+        let name: String
+        let bandGains: [Float]
+        let isUserPreset: Bool
+    }
+
+    private static let builtInPresets = EQPreset.allCases.map {
+        Preset(id: $0.id, name: $0.name, bandGains: $0.settings.bandGains, isUserPreset: false)
     }
 
     private struct Snapshot: Encodable {
@@ -218,6 +233,7 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
         let outputs: [Device]
         let inputs: [Device]
         let apps: [App]
+        let eqPresets: [Preset]
     }
 
     private func appSnapshot(_ row: DisplayableApp, visibleOutputs: Set<String>) -> App? {
@@ -226,7 +242,7 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
         let deviceID: String?
         let mode: DeviceSelectionMode
         let boost: BoostLevel
-        let eqEnabled: Bool
+        let eqSettings = eqSettings(for: row)
         let selection: Set<String>
         switch row {
         case .active(let app):
@@ -236,7 +252,6 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
             deviceID = engine.isFollowingDefault(for: app) ? nil : routedUID
             mode = engine.getDeviceSelectionMode(for: app)
             boost = engine.getBoost(for: app)
-            eqEnabled = engine.getEQSettings(for: app).isEnabled
             selection = engine.getSelectedDeviceUIDs(for: app)
         case .pinnedInactive:
             gain = engine.getVolumeForInactive(identifier: row.id)
@@ -244,7 +259,6 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
             deviceID = engine.isFollowingDefaultForInactive(identifier: row.id) ? nil : engine.getDeviceRoutingForInactive(identifier: row.id)
             mode = engine.getDeviceSelectionModeForInactive(identifier: row.id)
             boost = engine.getBoostForInactive(identifier: row.id)
-            eqEnabled = engine.getEQSettingsForInactive(identifier: row.id).isEnabled
             selection = engine.getSelectedDeviceUIDsForInactive(identifier: row.id)
         }
         let volume = VolumeMapping.gainToSlider(gain)
@@ -252,7 +266,8 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
                    muted: muted || (volume * 100).rounded() == 0, deviceID: deviceID,
                    isMultiDevice: mode == .multi, boost: Int(boost.rawValue),
                    selectedDeviceIDs: selection.intersection(visibleOutputs).sorted(),
-                   eqEnabled: eqEnabled, pinned: engine.isPinned(identifier: row.id), isActive: row.isActive)
+                   eqEnabled: eqSettings.isEnabled, eqBandGains: eqSettings.clampedGains,
+                   pinned: engine.isPinned(identifier: row.id), isActive: row.isActive)
     }
 
     private func snapshot(for client: UUID) -> Data? {
@@ -273,10 +288,13 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
         }
         let visibleOutputs = Set(outputs.map(\.id))
         let apps = engine.displayableApps.compactMap { appSnapshot($0, visibleOutputs: visibleOutputs) }
+        let userPresets = engine.settingsManager.getUserPresets().map {
+            Preset(id: $0.id.uuidString, name: $0.name, bandGains: $0.settings.clampedGains, isUserPreset: true)
+        }
         let snapshot = Snapshot(clientID: client, processID: ProcessInfo.processInfo.processIdentifier,
                                 appAudioAuthorized: engine.permission.status == .authorized,
                                 outputPriorityEnabled: engine.settingsManager.appSettings.outputDevicePriorityEnabled,
-                                outputs: outputs, inputs: inputs, apps: apps)
+                                outputs: outputs, inputs: inputs, apps: apps, eqPresets: Self.builtInPresets + userPresets)
         return try? JSONEncoder().encode(snapshot)
     }
 
@@ -379,18 +397,8 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
             } else if case .active(let app) = row, !engine.isPinned(app) {
                 engine.pinApp(app)
             }
-        case "setEQEnabled":
-            guard let enabled = request.enabled else { return }
-            switch row {
-            case .active(let app):
-                var settings = engine.getEQSettings(for: app)
-                settings.isEnabled = enabled
-                engine.setEQSettings(settings, for: app)
-            case .pinnedInactive:
-                var settings = engine.getEQSettingsForInactive(identifier: id)
-                settings.isEnabled = enabled
-                engine.setEQSettingsForInactive(settings, identifier: id)
-            }
+        case "setEQEnabled", "setEQBand", "setEQPreset", "saveEQPreset", "renameEQPreset", "deleteEQPreset":
+            applyEQ(request, to: row)
         case "setBoost":
             guard let value = request.boost, (1...4).contains(value), let boost = BoostLevel(rawValue: Float(value)) else { return }
             switch row {
@@ -411,6 +419,56 @@ final class StrataMixerBridge: ObservableObject, MenuBarPopupControlling {
             guard let uids = request.selectedDeviceIDs else { return }
             setRoutes(uids, for: row)
         default: break
+        }
+    }
+
+    private func eqSettings(for row: DisplayableApp) -> EQSettings {
+        switch row {
+        case .active(let app): return engine.getEQSettings(for: app)
+        case .pinnedInactive: return engine.getEQSettingsForInactive(identifier: row.id)
+        }
+    }
+
+    private func applyEQ(_ request: Request, to row: DisplayableApp) {
+        guard engine.permission.status == .authorized else { return }
+        var settings = eqSettings(for: row)
+        let manager = engine.settingsManager
+        switch request.action {
+        case "setEQEnabled":
+            guard let enabled = request.enabled else { return }
+            settings.isEnabled = enabled
+        case "setEQBand":
+            guard let band = request.band, settings.bandGains.indices.contains(band),
+                  let value = request.value,
+                  (Double(EQSettings.minGainDB)...Double(EQSettings.maxGainDB)).contains(value) else { return }
+            settings.bandGains[band] = Float(value)
+        case "setEQPreset":
+            guard let id = request.presetID else { return }
+            if let preset = EQPreset(rawValue: id) {
+                settings.bandGains = preset.settings.bandGains
+            } else if let uuid = UUID(uuidString: id), let preset = manager.getUserPresets().first(where: { $0.id == uuid }) {
+                settings.bandGains = preset.settings.clampedGains
+            } else {
+                return
+            }
+        case "saveEQPreset":
+            guard let name = request.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            manager.createUserPreset(name: name, settings: EQSettings(bandGains: settings.clampedGains))
+            return
+        case "renameEQPreset":
+            guard let id = request.presetID.flatMap(UUID.init(uuidString:)), let name = request.name else { return }
+            manager.updateUserPreset(id: id, name: name)
+            return
+        case "deleteEQPreset":
+            guard let id = request.presetID.flatMap(UUID.init(uuidString:)) else { return }
+            manager.deleteUserPreset(id: id)
+            return
+        default: return
+        }
+
+        switch row {
+        case .active(let app): engine.setEQSettings(settings, for: app)
+        case .pinnedInactive: engine.setEQSettingsForInactive(settings, identifier: row.id)
         }
     }
 

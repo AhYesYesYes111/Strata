@@ -10,7 +10,7 @@ sources = tests.parent / "Sources"
 cases = {
     "VolumeWheelTests": ["VolumeWheelInput", "ScrollWheelStep"],
     "MenuViewportTests": ["MenuDashboard", "VolumeWheelInput", "ScrollWheelStep", "FineTuneCard", "FineTuneConnection",
-                          "FineTuneSocket", "MonitorSession", "StatusPage", "ProcessMonitor", "HardwareTelemetry",
+                          "FineTuneSocket", "FineTuneEqualizer", "MonitorSession", "StatusPage", "ProcessMonitor", "HardwareTelemetry",
                           "StatusVitals", "LinkQuality", "Design", "Localization", "ContourMark"],
     "ContourGeometryTests": ["ContourArtwork", "ContourMark"],
     "MixerDiscoveryTests": ["FineTuneConnection", "FineTuneSocket", "Localization"],

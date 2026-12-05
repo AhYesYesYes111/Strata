@@ -27,7 +27,7 @@ def verify(app):
         raise RuntimeError("The companion must ship without the independent updater")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     if (info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("StrataMixerBridgeVersion") != 2
-            or info.get("StrataMixerControlsRevision") != 1 or "SUFeedURL" in info):
+            or info.get("StrataMixerControlsRevision") != 2 or "SUFeedURL" in info):
         raise RuntimeError("The companion bundle identity or capabilities are incorrect")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
     description = subprocess.run(["codesign", "-dvvv", app], capture_output=True, text=True, check=True)
