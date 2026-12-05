@@ -121,7 +121,7 @@ def build(finetune_app=None, *, without_finetune=False, finetune_packages=None, 
         plist = {
             "CFBundleName": "Strata", "CFBundleDisplayName": "Strata",
             "CFBundleIdentifier": bundle_id, "CFBundlePackageType": "APPL", "CFBundleExecutable": "Strata",
-            "CFBundleShortVersionString": "0.7.0", "CFBundleVersion": "7",
+            "CFBundleShortVersionString": "0.8.0", "CFBundleVersion": "8",
             "CFBundleDevelopmentRegion": "en", "CFBundleLocalizations": ["en", "zh-Hans"],
             "CFBundleInfoDictionaryVersion": "6.0",
             "LSMinimumSystemVersion": "13.0", "LSApplicationCategoryType": "public.app-category.utilities",

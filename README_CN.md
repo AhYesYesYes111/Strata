@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/AhYesYesYes111/Strata/releases/download/v0.7.0/Strata.zip">下载 macOS 版</a></strong>
+  <strong><a href="https://github.com/AhYesYesYes111/Strata/releases/download/v0.8.0/Strata.zip">下载 macOS 版</a></strong>
   · <a href="#下载与安装">安装</a>
   · <a href="#从源码构建">从源码构建</a>
   · <a href="README.md">English</a>
@@ -59,7 +59,7 @@
 
 ## 下载与安装
 
-下载并解压 `Strata.zip`，将 `Strata.app` 移到「应用程序」后打开。预编译版适用于搭载 **Apple 芯片**且运行 **macOS 13 或更新版本**的 Mac。FineTune 音频控制需要 macOS 15.4 或更新版本。[发布说明与 SHA-256 校验值](https://github.com/AhYesYesYes111/Strata/releases/tag/v0.7.0)
+下载并解压 `Strata.zip`，将 `Strata.app` 移到「应用程序」后打开。预编译版适用于搭载 **Apple 芯片**且运行 **macOS 13 或更新版本**的 Mac。FineTune 音频控制需要 macOS 15.4 或更新版本。[发布说明与 SHA-256 校验值](https://github.com/AhYesYesYes111/Strata/releases/tag/v0.8.0)
 
 <details>
 <summary>如果 macOS 阻止首次打开</summary>

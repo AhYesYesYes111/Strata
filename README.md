@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/AhYesYesYes111/Strata/releases/download/v0.7.0/Strata.zip">Download for macOS</a></strong>
+  <strong><a href="https://github.com/AhYesYesYes111/Strata/releases/download/v0.8.0/Strata.zip">Download for macOS</a></strong>
   · <a href="#install-on-macos">Install</a>
   · <a href="#build-from-source">Build from source</a>
   · <a href="README_CN.md">简体中文</a>
@@ -59,7 +59,7 @@ The same menu puts **FineTune** within reach. Turn down a single app, route its 
 
 ## Install on macOS
 
-Download `Strata.zip`, extract it, and move `Strata.app` to **Applications**. The published build runs on Apple silicon with macOS 13 or later. FineTune audio controls require macOS 15.4 or later. [Release notes and SHA-256 checksum](https://github.com/AhYesYesYes111/Strata/releases/tag/v0.7.0)
+Download `Strata.zip`, extract it, and move `Strata.app` to **Applications**. The published build runs on Apple silicon with macOS 13 or later. FineTune audio controls require macOS 15.4 or later. [Release notes and SHA-256 checksum](https://github.com/AhYesYesYes111/Strata/releases/tag/v0.8.0)
 
 <details>
 <summary>If macOS blocks the first launch</summary>
